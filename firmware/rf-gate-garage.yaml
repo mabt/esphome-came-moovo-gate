@@ -1,0 +1,181 @@
+# ESPHome — CAME garage shutter + Moovo/mHouse KeeLoq gate via ESP8266 + CC1101
+#
+# This single firmware does BOTH:
+#   - RX: captures raw 433.92 MHz OOK (remote_receiver dump:raw) — used to learn your codes
+#   - TX: replays CAME fixed codes (garage) and KeeLoq codes (gate)
+#
+# Replace every <PLACEHOLDER> and the example code arrays with YOUR captured values.
+# See docs/ for the full walkthrough.
+
+esphome:
+  name: rf-gate-garage
+  friendly_name: RF Gate Garage
+  includes:
+    - ./kaiju_codes.h        # rolling codes for the gate (generate yours, see docs)
+  on_boot:
+    priority: -100           # IMPORTANT: after components init, else SPI not ready
+    then:
+      - cc1101.begin_rx: radio
+
+esp8266:
+  board: nodemcuv2
+  restore_from_flash: true   # persist the rolling-code index across reboots
+
+preferences:
+  flash_write_interval: 0s   # write the counter immediately (stay in sync with receiver)
+
+logger:
+  level: DEBUG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Weak signal? these help a lot on ESP8266:
+  output_power: 20.5
+  power_save_mode: none
+  fast_connect: true
+  ap:
+    ssid: "RF-Gate-Garage"
+    password: !secret ap_fallback_password
+
+api:
+  encryption:
+    key: !secret api_key       # Home Assistant uses this to connect
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# === CC1101 over SPI ===
+spi:
+  clk_pin: GPIO14   # D5
+  mosi_pin: GPIO13  # D7
+  miso_pin: GPIO12  # D6
+
+cc1101:
+  id: radio
+  cs_pin: GPIO15    # D8
+  gdo0_pin:
+    number: GPIO4   # D2
+    allow_other_uses: true
+  frequency: 433.92MHz
+  modulation_type: ASK/OOK
+  output_power: 10
+
+# === Receiver (keep enabled to (re)capture remotes) ===
+remote_receiver:
+  pin:
+    number: GPIO4   # D2 (GDO0)
+    allow_other_uses: true
+  dump:
+    - raw
+  filter: 100us
+  idle: 8ms
+
+# === Transmitter (drives the CC1101) ===
+remote_transmitter:
+  pin:
+    number: GPIO4   # D2 (GDO0)
+    allow_other_uses: true
+  carrier_duty_percent: 100%
+  on_transmit:
+    then:
+      - cc1101.begin_tx: radio
+  on_complete:
+    then:
+      - cc1101.set_idle: radio
+      - cc1101.begin_rx: radio
+
+# === Rolling-code index for the gate (persistent in flash) ===
+number:
+  - platform: template
+    id: kaiju_index
+    name: "Gate - code index"
+    optimistic: true
+    restore_value: true
+    min_value: 0
+    max_value: 19          # set to KAIJU_CODE_COUNT - 1
+    step: 1
+    initial_value: 0
+
+text_sensor:
+  - platform: template
+    name: "Gate - codes left"
+    lambda: 'return std::to_string(KAIJU_CODE_COUNT - (int)id(kaiju_index).state);'
+    update_interval: 30s
+
+script:
+  # ---- GARAGE (CAME fixed code) ----
+  # Each script below = one captured button, idealised to its OWN timing.
+  # CAPTURE YOUR OWN with tools/capture.py — every remote differs (e.g. short/long
+  # ~290/590 us on one remote vs ~320/640 us on another). Using the wrong timing
+  # = the receiver ignores you (see docs/troubleshooting.md).
+  - id: send_garage_up
+    then:
+      - remote_transmitter.transmit_raw:
+          repeat: { times: 10, wait_time: 9ms }
+          # <<< REPLACE with YOUR captured "up" timings >>>
+          code: [300, -300, 600, -300, 600, -600, 300, -600, 300, -300,
+                 600, -600, 300, -300, 600, -600, 300, -300, 600, -600,
+                 300, -300, 600, -300, 600, -300, 600, -600, 300, -600,
+                 300, -300, 600, -300, 600, -600, 300, -300, 600, -600,
+                 300, -600, 300, -300, 600, -600, 300, -300, 600]
+  - id: send_garage_down
+    then:
+      - remote_transmitter.transmit_raw:
+          repeat: { times: 10, wait_time: 9ms }
+          # <<< REPLACE with YOUR captured "down" timings >>>
+          code: [300, -300, 600, -300, 600, -600, 300, -600, 300, -300,
+                 600, -600, 300, -300, 600, -600, 300, -300, 600, -600,
+                 300, -300, 600, -300, 600, -300, 600, -600, 300, -600,
+                 300, -300, 600, -300, 600, -600, 300, -300, 600, -600,
+                 300, -600, 300, -300, 600, -300, 600, -600, 300]
+
+  # ---- GATE (KeeLoq) enrolment: hold-equivalent emission ----
+  # Light + delayed so the ESP8266 doesn't watchdog-crash during a long emission.
+  # Trigger this, walk to the receiver, press P1 once (short!), watch the GREEN LED
+  # blink 3x = enrolled. See docs/portail-moovo-keeloq.md.
+  - id: pair_gate
+    then:
+      - logger.log: "Pairing: go press P1 (short). Emission in 12s."
+      - delay: 12s
+      - repeat:
+          count: 14
+          then:
+            - if:
+                condition:
+                  lambda: 'return (int)id(kaiju_index).state < KAIJU_CODE_COUNT;'
+                then:
+                  - remote_transmitter.transmit_raw:
+                      repeat: { times: 6, wait_time: 15ms }
+                      code: !lambda 'return kaiju_expand((int)id(kaiju_index).state);'
+            - delay: 120ms
+      - number.increment: kaiju_index
+      - logger.log: "Pairing emission done."
+
+button:
+  - platform: template
+    name: "Garage Up"
+    icon: "mdi:arrow-up-bold-box"
+    on_press: [ script.execute: send_garage_up ]
+
+  - platform: template
+    name: "Garage Down"
+    icon: "mdi:arrow-down-bold-box"
+    on_press: [ script.execute: send_garage_down ]
+
+  - platform: template
+    name: "Gate Pairing"
+    on_press: [ script.execute: pair_gate ]
+
+  - platform: template
+    name: "Gate"
+    on_press:
+      - if:
+          condition:
+            lambda: 'return (int)id(kaiju_index).state < KAIJU_CODE_COUNT;'
+          then:
+            - remote_transmitter.transmit_raw:
+                repeat: { times: 6, wait_time: 15ms }
+                code: !lambda 'return kaiju_expand((int)id(kaiju_index).state);'
+            - number.increment: kaiju_index

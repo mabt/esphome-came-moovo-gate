@@ -1,0 +1,19 @@
+# Secrets — NEVER commit
+secrets.yaml
+*.token
+.ha_token/
+
+# Your real generated rolling codes / captures (device-specific, keep private)
+firmware/kaiju_codes.h
+codes.json
+*.captured.json
+*.log
+
+# ESPHome build artifacts
+.esphome/
+*.bin
+
+# Python
+__pycache__/
+*.pyc
+.venv/

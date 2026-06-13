@@ -1,0 +1,42 @@
+#pragma once
+// Compact rolling-code storage for the gate (KeeLoq mHouse).
+//
+// Generate the REAL version with tools/gen_kaiju_header.py from a Kaiju JSON export,
+// then save it as kaiju_codes.h (no extension). This .example only shows the format.
+//
+// Only the 32-bit "hop" (encrypted counter) changes per code; the preamble (PRE),
+// the trailing fixed part (TAIL = serial+button bits) and the PWM data timing are
+// constant -> we store 4 bytes/code + two small templates. 1000+ codes fit easily.
+//
+// ⚠️ THE BUG THAT COSTS HOURS (see docs/troubleshooting.md):
+//   pgm_read_word() returns a *uint16*. A negative int16 (e.g. -440 = 0xFE48) read
+//   as unsigned becomes 65096 -> the low pulses of the frame become huge positives
+//   -> garbage frame -> the receiver never decodes it (it "almost" pairs but never
+//   operates). FIX: cast to (int16_t) FIRST:  (int)(int16_t)pgm_read_word(...)
+
+#include <vector>
+#include <pgmspace.h>
+
+// --- EXAMPLE DATA (synthetic — replace with your generated header) ---
+static const int KAIJU_CODE_COUNT = 2;
+
+// Preamble: ~12 short pulses then the sync gap (timings in microseconds; signs = high/low)
+static const int16_t KAIJU_PRE[]  PROGMEM = {440,-440,440,-440,440,-440,440,-440,440,-440,440,-440,440,-440,440,-440,440,-440,440,-440,440,-440,440,-4278};
+// Tail: the constant part of the frame after the 32 hop bits (serial+button bits + trailing)
+static const int16_t KAIJU_TAIL[] PROGMEM = {440,-880,880,-440,440,-880,880,-440};   // (truncated example)
+static const int KAIJU_PRE_LEN  = 24;
+static const int KAIJU_TAIL_LEN = 8;
+// One 32-bit hop per code (the encrypted counter). Yours will have hundreds of these.
+static const uint32_t KAIJU_HOPS[] PROGMEM = {0xC835B39F, 0x1394C697};
+
+inline std::vector<int> kaiju_expand(int idx){
+  std::vector<int> o;
+  if(idx<0||idx>=KAIJU_CODE_COUNT) return o;
+  o.reserve(KAIJU_PRE_LEN+64+KAIJU_TAIL_LEN);
+  // NOTE the (int16_t) cast — without it negative timings are corrupted:
+  for(int i=0;i<KAIJU_PRE_LEN;i++)  o.push_back((int)(int16_t)pgm_read_word(&KAIJU_PRE[i]));
+  uint32_t v=pgm_read_dword(&KAIJU_HOPS[idx]);
+  for(int b=31;b>=0;b--){ if((v>>b)&1){o.push_back(440);o.push_back(-880);} else {o.push_back(880);o.push_back(-440);} }
+  for(int i=0;i<KAIJU_TAIL_LEN;i++) o.push_back((int)(int16_t)pgm_read_word(&KAIJU_TAIL[i]));
+  return o;
+}
